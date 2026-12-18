@@ -3,10 +3,10 @@
 // and a colour for what it is, a changed file's name takes the colour of its change, and a
 // folder with changes inside it takes theirs and a dot.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
+import { v_flex, h_flex, Editor, EditorState, InputState, Input } from "gpui-base";
 import { CommitBar } from "./commit-bar.js";
 import { History } from "./history.js";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, openOverlay, closeOverlay, notify } from "herdr";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -137,8 +137,83 @@ async function directory(path, on) {
   return out;
 }
 
+// Opens a folder as a VS Code window: the `code` command, else the app itself on macOS.
+// With a file: that file, in its folder's window.
+async function openInCode(folder, file) {
+  try {
+    const what = file ? [folder, "--goto", file] : [folder];
+    const r = await exec("code", what).catch(() => null);
+    if (r?.code === 0) return;
+    const app = await exec("open", ["-a", "Visual Studio Code", ...(file ? [folder, file] : [folder])]).catch(() => null);
+    if (app?.code !== 0) notify({ title: "Could not open VS Code", body: (r?.stderr || app?.stderr || "The code command was not found").trim(), level: "error" });
+  } catch (e) { notify({ title: "Could not open VS Code", body: String(e?.message ?? e), level: "error" }); }
+}
+
+// A git remote's address as its web page: git@host:org/repo.git and ssh://git@host/org/repo.git
+// become https://host/org/repo.
+function webUrl(remote) {
+  const m = remote.match(/^(?:[\w.-]+@)?([\w.-]+):(?!\/\/)(.+)$/) ?? remote.match(/^(?:ssh|git|https?):\/\/(?:[^@\/]+@)?([^\/:]+)(?::\d+)?\/(.+)$/);
+  return m ? `https://${m[1]}/${m[2].replace(/\.git\/?$/, "")}` : null;
+}
+
+// The repository's page on its host (GitHub, ...): the remote the current branch tracks,
+// else origin, else the first one. With a file: that file or folder there, on the branch's
+// upstream (else the branch by its own name). Resolves to { url } or { error }.
+async function remotePage(folder, on, file) {
+  const fail = error => ({ error });
+  try {
+    const git = async args => { const r = await exec("git", args, { cwd: folder, on }).catch(() => null); return r?.code === 0 ? r.stdout.trim() : ""; };
+    const branch = await git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    const names = (await git(["remote"])).split("\n").filter(Boolean);
+    const tracked = branch && await git(["config", `branch.${branch}.remote`]);
+    const name = names.includes(tracked) ? tracked : names.includes("origin") ? "origin" : names[0];
+    if (!name) return fail("This repository has no remote");
+    const remote = await git(["remote", "get-url", name]), url = webUrl(remote);
+    if (!url) return fail(`${name} is not a web address: ${remote}`);
+    if (!file?.relative) return { url };
+    const upstream = await git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]);
+    const ref = upstream.startsWith(`${name}/`) ? upstream.slice(name.length + 1) : branch || await git(["rev-parse", "HEAD"]);
+    const kind = file.dir ? "tree" : "blob", host = new URL(url).hostname;
+    const view = host.includes("gitlab") ? `-/${kind}` : host.includes("bitbucket") ? "src" : kind;
+    return { url: `${url}/${view}/${ref.split("/").map(encodeURIComponent).join("/")}/${file.relative.split("/").map(encodeURIComponent).join("/")}` };
+  } catch (e) { return fail(String(e?.message ?? e)); }
+}
+
+// Runs one program for a menu item and says why if it fails.
+const act = (title, command, args, on) => exec(command, args, { on })
+  .then(r => { if (r.code !== 0) notify({ title, body: r.stderr.trim() || `${command} failed`, level: "error" }); },
+    e => notify({ title, body: String(e?.message ?? e), level: "error" }));
+
+// Starts the browser in one call: a menu that closes itself strands anything it still awaits.
+function browse({ url, error }) {
+  if (!url) return notify({ title: "Could not open the remote", body: error, level: "error" });
+  const mac = window()?.platform === "macos", win = window()?.platform === "windows";
+  exec(mac ? "open" : win ? "cmd" : "xdg-open", win ? ["/c", "start", "", url] : [url]).catch(() => {});
+}
+
 export default class Files extends View {
   init(_props, cx) {
+    // The same mod is its own right-click menu and rename box: opened as a popup with
+    // props { menu, folder, on, repo, file? } or as a dialog with props { rename: file }.
+    const p = props();
+    if (p?.rename) {
+      this.text = p.rename.name;
+      this.input = InputState.new({ value: this.text });
+      const dot = this.text.lastIndexOf(".");
+      this.input.set_selected_range({ start: 0, end: dot > 0 && !p.rename.dir ? dot : this.text.length });
+      this.input.on("change", (_e, cx) => { this.text = this.input.value(); cx.notify(); });
+      this.input.on("submit", () => this.rename());
+      this.input.focus();
+      cx.timer.after(600, () => this.input.focus());
+      this.handle = cx.focus_handle();
+      return;
+    }
+    if (p?.menu) {
+      this.handle = cx.focus_handle(); this.handle.focus(); this.at = 0;
+      // Looked up while the menu is open, so choosing it is a single call.
+      if (p.repo) this.page = remotePage(p.folder, p.on, p.file).then(page => { this.found = page; return page; });
+      return;
+    }
     this.saved = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {}; this.inside = {};
     this.hist = new History({ mod: "my-files", repo: () => this.repo ? { root: this.repo, on: this.on } : null });
@@ -330,6 +405,7 @@ export default class Files extends View {
       const [icon, colour] = entry.dir ? [open ? "folder-open" : "folder", "muted"] : kind(entry.name);
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
+        .on_mouse_down("right", (_e, cx) => this.menu(cx, { path, dir: entry.dir }))
         .child(entry.dir ? svg(`mods/my-files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/my-files/${icon}.svg`).size(14).flex_none().text_color(t[colour] ?? t.muted))
         .child(div().flex_1().min_w(0).truncate().when(Boolean(mark), el => el.text_color(markColour(mark, t))).child(entry.name))
@@ -340,13 +416,100 @@ export default class Files extends View {
     return out;
   }
 
+  // Right-click. On a row (or anywhere while a file is previewed): that file's or folder's
+  // options, then the repository's. Elsewhere: only the repository's, which act on its root
+  // (else the shown folder). VS Code, Finder and the Trash are for this machine's folders only.
+  menu(cx, entry) {
+    cx.stop_propagation();
+    const folder = this.repo ?? this.root, on = this.on ?? null, repo = Boolean(this.repo);
+    if (!folder) return;
+    entry ??= this.file ? { path: this.file, dir: false } : null;
+    const file = entry && { path: under(this.root, entry.path), name: entry.path.split("/").pop(), dir: entry.dir, on,
+      relative: under(this.root, entry.path).slice(folder.length).replace(/^\//, "") };
+    const count = (file ? (on ? 3 : file.dir ? 5 : 6) : 0) + (on ? 0 : 1) + (repo ? 1 : 0);
+    if (!count) return;
+    openOverlay({ mod: "my-files", kind: "popup", width: 220, height: 10 + 31 * count + (file ? 9 : 0), props: { menu: true, folder, on, repo, file } });
+  }
+
+  renderMenu(cx) {
+    const t = theme(), { folder, on, repo, file, overlay } = props();
+    const copy = text => cx => { cx.write_to_clipboard(text); };
+    // [label, icon, action]; null draws a line.
+    const list = [
+      ...(file ? [
+        ...(on || file.dir ? [] : [["Open in VS Code", "code", () => { openInCode(folder, file.path); }]]),
+        ...(on ? [] : [["Reveal in Finder", "folder-open", () => act("Could not reveal it", "open", ["-R", file.path])]]),
+        ["Copy path", "file", copy(file.path)],
+        ["Copy relative path", "file", copy(file.relative)],
+        ["Rename…", "text", () => { openOverlay({ mod: "my-files", kind: "dialog", width: 420, height: 190, props: { rename: file } }); }],
+        ...(on ? [] : [["Move to Trash", "archive", () => act("Could not move it to the Trash", "trash", [file.path])]]),
+        null,
+      ] : []),
+      ...(on ? [] : [[file ? "Open folder in VS Code" : "Open in VS Code", "code", () => { openInCode(folder); }]]),
+      ...(repo ? [[file ? "Open on remote" : "Open remote", "git", cx => this.found?.url ? cx.open_url(this.found.url) : this.page.then(browse)]] : []),
+    ];
+    while (list.at(-1) === null) list.pop();
+    const items = list.filter(Boolean);
+    // Closed only once the item has started what it does.
+    const choose = (i, cx) => Promise.resolve().then(() => items[i]?.[2](cx)).finally(() => closeOverlay(overlay));
+    return v_flex().id("files-menu").track_focus(this.handle).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
+      .on_key_down((e, cx) => {
+        if (e.key === "down") this.at = (this.at + 1) % items.length;
+        else if (e.key === "up") this.at = (this.at + items.length - 1) % items.length;
+        else if (e.key === "enter") choose(this.at, cx);
+        else if (e.key === "escape") closeOverlay(overlay);
+        else return;
+        cx.notify();
+      })
+      .children(list.map(it => {
+        if (!it) return div().mx(7).my(4).h(1).flex_none().bg(t.border);
+        const i = items.indexOf(it);
+        return h_flex().id(`files-mi-${i}`).h(31).flex_none().px(8).gap(9).rounded(7).items_center().text_color(t.foreground)
+          .when(i === this.at, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => choose(i, cx))
+          .child(svg(`mods/my-files/${it[1]}.svg`).size(14).flex_none().text_color(t.muted))
+          .child(div().flex_1().child(it[0]));
+      }));
+  }
+
+  // Renames in place, never over something that is already there.
+  rename() {
+    const { rename: file, overlay } = props(), name = this.text.trim();
+    if (!name || name === file.name || /[\/\0]/.test(name)) return closeOverlay(overlay);
+    const to = file.path.slice(0, file.path.length - file.name.length) + name;
+    exec("sh", ["-c", 'if [ -e "$2" ] || [ -L "$2" ]; then echo "$3 already exists" >&2; exit 1; fi; mv -- "$1" "$2"', "rename", file.path, to, name], { on: file.on })
+      .then(r => { if (r.code !== 0) notify({ title: "Could not rename it", body: r.stderr.trim(), level: "error" }); },
+        e => notify({ title: "Could not rename it", body: String(e?.message ?? e), level: "error" }))
+      .finally(() => closeOverlay(overlay));
+  }
+
+  renderRename() {
+    const t = theme(), { rename: file, overlay } = props();
+    const button = (id, text, primary, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
+      .border_1().border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
+      .text_color(primary ? t.solid_foreground : t.foreground).text_size(12.5).font_medium().cursor_pointer()
+      .hover(s => s.opacity(0.88)).on_click(action).child(text);
+    return v_flex().id("files-rename").track_focus(this.handle).w_full().min_h(0).p(18).bg(t.popover).text_color(t.foreground)
+      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(overlay); cx.stop_propagation(); } })
+      .child(h_flex().items_center().child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold().child(`Rename ${file.name}`))
+        .child(div().text_size(11).text_color(t.dim).child("Esc")))
+      .child(div().pt(16).pb(7).text_size(11.5).text_color(t.dim).child("Name"))
+      .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(t.accent).bg(t.background).text_size(12.8).text_color(t.foreground))
+      .child(h_flex().pt(20).gap(8).justify_end()
+        .child(button("fr-cancel", "Cancel", false, () => closeOverlay(overlay)))
+        .child(button("fr-save", "Rename", true, () => this.rename())));
+  }
+
   render(cx) {
+    if (props()?.rename) return this.renderRename();
+    if (props()?.menu) return this.renderMenu(cx);
     if (key() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
     const t = theme();
     const font = this.code ? settings() : null;
     const bare = props()?.bare === true;
     return v_flex().id("files").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
+      .on_mouse_down("right", (_e, cx) => this.menu(cx))
       .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .child(h_flex().h(bare ? 32 : 42).flex_none().px(14).gap(8).items_center()
         .when(bare, el => el.text_size(12.5))

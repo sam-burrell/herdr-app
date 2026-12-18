@@ -1,0 +1,19 @@
+# Only what is mine is tracked: Herdr writes and rewrites the rest of this folder itself.
+/*
+!/.gitignore
+!/README.md
+!/AGENTS.local.md
+!/settings.json
+!/keys.json
+!/layouts/
+/layouts/*
+!/layouts/main-usage.json
+!/mods/
+/mods/*
+!/mods/my-files/
+!/mods/my-changes/
+!/mods/signal/
+!/mods/usage-limits/
+# Written into every mod by the app.
+gpui-kit.d.ts
+jsconfig.json

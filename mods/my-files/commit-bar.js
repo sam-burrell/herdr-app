@@ -43,8 +43,8 @@ export class CommitBar {
     this.status(cx);
   }
 
-  // The branch, whether anything is uncommitted, and the commits to pull and to push, as of the
-  // last fetch. Asked again every 5 seconds while the window is in front, and after each job.
+  // The branch, how many files have uncommitted changes (untracked ones included), and the
+  // commits to pull and to push, as of the last fetch. Asked again every 5 seconds while the window is in front, and after each job.
   status(cx, now = false) {
     const repo = this.host.repo(), at = this.at;
     if (!repo) { this.state = null; return; }
@@ -59,7 +59,7 @@ export class CommitBar {
           const head = find("head")?.join(" "), ab = find("ab");
           state = {
             branch: head === "(detached)" ? (find("oid")?.[0] ?? "").slice(0, 7) : head ?? "",
-            dirty: lines.some(l => l && !l.startsWith("#")),
+            changes: lines.filter(l => l && !l.startsWith("#")).length,
             ahead: ab ? Number(ab[0]) : null, behind: ab ? -Number(ab[1]) : null,
           };
         }
@@ -137,18 +137,19 @@ export class CommitBar {
   }
 
   // As an editor's status bar has it: the branch (starred while anything is uncommitted), then
-  // the sync mark with the commits to pull and to push. A branch with no upstream shows no counts.
+  // the sync mark with the commits to pull and to push, then the files changed and not yet
+  // committed. A branch with no upstream shows only the last.
   origin(t, ready) {
     const mod = this.host.mod, s = this.state, running = this.busy === "sync";
     return h_flex().flex_none().gap(8).items_center().text_size(12).text_color(t.muted)
       .child(h_flex().gap(4).items_center()
         .child(svg(`mods/${mod}/git.svg`).size(13).flex_none())
-        .child(div().max_w(110).truncate().child(`${s.branch}${s.dirty ? "*" : ""}`)))
+        .child(div().max_w(110).truncate().child(`${s.branch}${s.changes ? "*" : ""}`)))
       .child(h_flex().id("commit-bar-sync").h(30).px(6).gap(5).items_center().rounded(8)
         .when(ready, el => el.cursor_pointer().hover(st => st.bg(t.hover).text_color(t.foreground)))
         .on_click((_e, cx) => { if (ready) this.remote(cx); })
         .child(running ? svg(`mods/${mod}/spinner.svg`).size(13).flex_none().spin(900) : svg(`mods/${mod}/sync.svg`).size(13).flex_none())
-        .when(s.behind !== null, el => el.child(`${s.behind}↓ ${s.ahead}↑`)));
+        .child(`${s.behind !== null ? `${s.behind}↓ ${s.ahead}↑ ` : ""}${s.changes}±`));
   }
 
   render(t) {

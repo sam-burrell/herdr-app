@@ -4,6 +4,7 @@ My [Herdr](https://herdr.dev) setup: the parts of `~/.config/herdr-app` that are
 
 - `mods/my-files`, `mods/my-changes`: Files and Changes panels with a tig-like history and a commit row
 - `mods/usage-limits`: Claude Code / Codex limits in the status bar
+- `mods/signal`: Signal AI logo and `signal login` access level in the sidebar
 - `layouts/main-usage.json`: the layout that places them
 - `settings.json`, `keys.json`, `AGENTS.local.md`
 
